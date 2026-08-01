@@ -29,6 +29,7 @@ from collections import defaultdict
 
 import requests
 
+from bio_toolkit.config import openalex_email
 from bio_toolkit.util.retry import retry_on_failure
 
 logger = logging.getLogger(__name__)
@@ -81,12 +82,23 @@ def _tags_to_keywords(tags: list[str]) -> list[str]:
 class OpenAlexClient:
     """Client for the OpenAlex API."""
 
-    def __init__(self, api_key: str | None = None, delay: float = 0.05):
+    def __init__(
+        self,
+        api_key: str | None = None,
+        delay: float = 0.05,
+        mailto: str | None = None,
+    ):
         self.session = requests.Session()
         self.delay = delay
         self.params: dict[str, str] = {}
         if api_key:
             self.params["api_key"] = api_key
+        # Polite pool: OpenAlex gives requests carrying a contact address a
+        # faster, more predictable rate limit. Pass mailto="" to opt out.
+        contact = openalex_email() if mailto is None else mailto
+        if contact:
+            self.params["mailto"] = contact
+            self.session.headers["User-Agent"] = f"bio_toolkit (mailto:{contact})"
         self._failed_requests = 0
 
     @property

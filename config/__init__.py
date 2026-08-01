@@ -100,3 +100,13 @@ def ncbi_email() -> str:
     asks for an email so it can warn before rate-limiting.
     """
     return os.environ.get("NCBI_EMAIL") or NCBI_DEFAULT_EMAIL
+
+
+def openalex_email() -> str:
+    """Return the contact email for the OpenAlex polite pool.
+
+    Env `OPENALEX_EMAIL`, else the project's research contact. Not a secret —
+    OpenAlex routes requests carrying a `mailto` to a faster, more consistently
+    rate-limited pool, which is what keeps bulk resolution from 429-ing.
+    """
+    return os.environ.get("OPENALEX_EMAIL") or NCBI_DEFAULT_EMAIL
