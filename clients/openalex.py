@@ -1103,7 +1103,11 @@ class OpenAlexClient:
         """
         if not title:
             return []
-        safe_title = title.replace(",", " ").replace("|", " ")
+        # OpenAlex filter syntax: ',' and '|' separate values, and a leading '!'
+        # negates — a raw title carrying them yields a 400, not a bad match.
+        safe_title = re.sub(r"[,|!<>()*]", " ", title).strip()
+        if not safe_title:
+            return []
         filters = [f"title.search:{safe_title}", "is_retracted:false"]
         if year:
             filters.append(f"from_publication_date:{year}-01-01")

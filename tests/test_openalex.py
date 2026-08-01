@@ -217,3 +217,19 @@ def test_search_by_title_sanitizes_commas(monkeypatch):
     f = captured["params"]["filter"]
     assert "title.search:Corneal dystrophy  recessive form" in f
     assert "title.search:Corneal dystrophy, recessive" not in f
+
+
+def test_search_by_title_strips_filter_syntax(monkeypatch):
+    """A raw md title can carry '!', '*', '(' ... — unsanitised they 400 the API."""
+    from bio_toolkit.clients.openalex import OpenAlexClient
+    seen = {}
+    c = OpenAlexClient()
+    monkeypatch.setattr(c, "_get", lambda ep, params=None: seen.update(params or {}) or {"results": []})
+    c.search_by_title("![image 1](<x_images/f.png>) *Title*, part|two")
+    assert not set("!*<>()|,") & set(seen["filter"].split("title.search:")[1].split(",")[0])
+
+
+def test_client_joins_polite_pool_by_default():
+    from bio_toolkit.clients.openalex import OpenAlexClient
+    assert "@" in OpenAlexClient().params["mailto"]
+    assert OpenAlexClient(mailto="").params == {}
