@@ -269,3 +269,69 @@ def test_convert_marker_failure_captured(tmp_path):
     res = pdf_to_md.convert_single_marker(pdf, pdfs_dir, out_dir, boom, lambda r: r)
     assert res["success"] is False
     assert "model exploded" in res["error"]
+
+
+# -- conversion timeout -------------------------------------------------------
+
+def _sleeper_popen(seconds: int):
+    """Replacement Popen that launches a plain sleeping python, ignoring the real cmd."""
+    import subprocess
+    import sys
+
+    real_popen = subprocess.Popen
+
+    def _fake(cmd, **kw):
+        # Drop the caller's stdio wiring: under pytest's capture the temp-file handle
+        # can't be inherited. Only the deadline behaviour is under test here.
+        kw.pop("stdout", None)
+        kw.pop("stderr", None)
+        kw.pop("stdin", None)
+        return real_popen([sys.executable, "-c", f"import time; time.sleep({seconds})"],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, **kw)
+
+    return _fake
+
+
+def test_convert_with_timeout_kills_the_worker(monkeypatch):
+    """The deadline is enforced, and enforcing it doesn't take much longer than it."""
+    import subprocess
+    import time
+
+    monkeypatch.setattr(subprocess, "Popen", _sleeper_popen(120))
+    start = time.time()
+    with pytest.raises(TimeoutError, match="exceeded 2s"):
+        pdf_to_md._convert_with_timeout("in.pdf", "out_dir", 2)
+    assert time.time() - start < 30          # deadline + kill grace, not the 120s sleep
+
+
+def test_convert_single_reports_timed_out(tmp_path, monkeypatch):
+    """A timed-out PDF comes back as a failure flagged timed_out, not an exception."""
+    def _boom(input_path, output_dir, timeout):
+        raise TimeoutError(f"conversion exceeded {timeout:g}s")
+
+    monkeypatch.setattr(pdf_to_md, "_convert_with_timeout", _boom)
+    pdf = tmp_path / "slow.pdf"
+    pdf.write_bytes(b"%PDF fake")
+
+    result = pdf_to_md.convert_single_opendataloader(
+        pdf, tmp_path, tmp_path / "out", timeout=5)
+
+    assert result["timed_out"] is True
+    assert result["success"] is False
+    assert "exceeded 5s" in result["error"]
+
+
+def test_convert_single_without_timeout_runs_in_process(tmp_path, monkeypatch):
+    """timeout=None keeps the old in-process call — no subprocess overhead."""
+    calls = []
+    monkeypatch.setattr(pdf_to_md, "_odl_convert",
+                        lambda i, o: calls.append((i, o)))
+    monkeypatch.setattr(pdf_to_md, "_convert_with_timeout",
+                        lambda *a: pytest.fail("must not spawn a worker"))
+    pdf = tmp_path / "p.pdf"
+    pdf.write_bytes(b"%PDF fake")
+
+    pdf_to_md.convert_single_opendataloader(pdf, tmp_path, tmp_path / "out")
+
+    assert len(calls) == 1

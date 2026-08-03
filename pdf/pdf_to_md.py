@@ -28,6 +28,7 @@ import json
 import logging
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 from datetime import date
@@ -103,6 +104,74 @@ def compute_source_relative(pdf_path: Path, pdfs_dir: Path) -> str:
 
 # -- OpenDataLoader engine ----------------------------------------------------
 
+KILL_GRACE = 15.0     # seconds allowed for the reaper / the worker to actually die
+
+
+def _odl_convert(input_path: str, output_dir: str) -> None:
+    """The bare OpenDataLoader call. Module-level so it can be spawned (Windows)."""
+    from opendataloader_pdf import convert
+
+    convert(input_path=input_path, output_dir=output_dir, format="markdown", quiet=True)
+
+
+def _kill_process_tree(pid: int) -> None:
+    """Kill a process and its descendants.
+
+    OpenDataLoader shells out to `java -jar`, so terminating the Python worker
+    alone would orphan the JVM — which is the process actually burning the time.
+    """
+    if sys.platform == "win32":
+        try:
+            # /T can sit for a minute on an unresponsive JVM; /F has already been
+            # issued by then, so don't let the reaper outlast the work it replaced.
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                           capture_output=True, check=False, timeout=KILL_GRACE)
+        except subprocess.TimeoutExpired:
+            logger.warning("taskkill did not return within %gs for pid %s", KILL_GRACE, pid)
+    else:
+        try:
+            os.killpg(os.getpgid(pid), 9)
+        except (ProcessLookupError, PermissionError, AttributeError):
+            try:
+                os.kill(pid, 9)
+            except ProcessLookupError:
+                pass
+
+
+def _convert_with_timeout(input_path: str, output_dir: str, timeout: float) -> None:
+    """Run the OpenDataLoader conversion in a child process, bounded by *timeout*.
+
+    The library gives no timeout hook (it calls subprocess.run on the jar with none),
+    so isolation in a killable process is the only way to bound a pathological PDF.
+    Raises TimeoutError when the budget is exceeded.
+
+    A subprocess, not multiprocessing: `spawn` re-imports the parent's __main__, so a
+    caller without a main guard would recursively re-run itself.
+    """
+    cmd = [sys.executable, "-m", "bio_toolkit.pdf._odl_worker", input_path, output_dir]
+    kwargs = {} if sys.platform == "win32" else {"start_new_session": True}
+    # Output goes to a file, not a pipe: the JVM inherits a pipe handle and the parent
+    # would then block draining it long after the tree was killed.
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as log:
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,   # never read a console
+                                stdout=log, stderr=subprocess.STDOUT, **kwargs)
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # The worker joined a kill-on-close job, so killing it reaps the JVM too;
+            # the process-tree walk is only the fallback (and is far slower).
+            proc.kill()
+            try:
+                proc.wait(timeout=KILL_GRACE)
+            except subprocess.TimeoutExpired:
+                _kill_process_tree(proc.pid)
+            raise TimeoutError(f"conversion exceeded {timeout:g}s")
+        if proc.returncode != 0:
+            log.seek(0)
+            raise RuntimeError(
+                f"conversion worker exited {proc.returncode}: {log.read().strip()[-500:]}")
+
+
 def convert_single_opendataloader(
     pdf_path: Path,
     pdfs_dir: Path,
@@ -110,15 +179,20 @@ def convert_single_opendataloader(
     topic: str | None = None,
     force: bool = False,
     disable_images: bool = False,
+    timeout: float | None = None,
 ) -> dict:
     """Convert a single PDF using opendataloader-pdf (fast, rule-based).
 
     ``opendataloader_pdf`` is imported lazily so importing this module does not
     require the heavyweight converter.
-    """
-    from opendataloader_pdf import convert
 
-    result = {"path": str(pdf_path), "success": False, "error": None, "skipped": False}
+    *timeout* (seconds) bounds the conversion: past it the worker and its JVM are
+    killed and the result comes back as a failure with ``timed_out`` set. Left None,
+    the call runs in-process and can block indefinitely — a real corpus contains a
+    few PDFs that never finish.
+    """
+    result = {"path": str(pdf_path), "success": False, "error": None,
+              "skipped": False, "timed_out": False}
     output_path = compute_output_path(pdf_path, pdfs_dir, output_dir)
 
     if output_path.exists() and not force:
@@ -135,12 +209,10 @@ def convert_single_opendataloader(
 
         # opendataloader default output is JSON containing markdown content.
         # We request markdown format and extract from the response.
-        convert(
-            input_path=str(safe_path),
-            output_dir=tmp_dir,
-            format="markdown",
-            quiet=True,
-        )
+        if timeout is None:
+            _odl_convert(str(safe_path), tmp_dir)
+        else:
+            _convert_with_timeout(str(safe_path), tmp_dir, timeout)
 
         # Find the generated output file (may be .md or .json depending on version)
         out_files = [f for f in Path(tmp_dir).iterdir() if f.is_file() and f.suffix in {".md", ".json"}]
@@ -187,6 +259,11 @@ def convert_single_opendataloader(
         logger.info("Converted: %s -> %s", pdf_path.name, output_path)
         result["success"] = True
         result["output"] = str(output_path)
+
+    except TimeoutError as e:
+        logger.error("Timed out converting %s: %s", pdf_path.name, e)
+        result["error"] = str(e)
+        result["timed_out"] = True
 
     except Exception as e:
         logger.error("Failed to convert %s: %s", pdf_path.name, e)
@@ -317,6 +394,13 @@ def main(argv: list[str] | None = None):
         action="store_true",
         help="Skip image extraction from PDFs",
     )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Per-PDF conversion budget in seconds (opendataloader engine); "
+             "the worker and its JVM are killed past it. Default: unbounded",
+    )
     args = parser.parse_args(argv)
 
     pdfs_dir = Path(args.pdfs_dir).resolve()
@@ -366,6 +450,7 @@ def main(argv: list[str] | None = None):
                 topic=args.topic,
                 force=args.force,
                 disable_images=args.disable_images,
+                timeout=args.timeout,
             )
         results.append(r)
 
