@@ -1,6 +1,8 @@
 """Deterministic entity normalization for the fact store.
 
-Genes -> approved HGNC symbol (bio_toolkit.clients.hgnc.resolve_symbol).
+Genes -> approved HGNC symbol (bio_toolkit.clients.hgnc_cache.resolve_symbol_cached
+— the persistent-cache wrapper; HGNC round trips are 3-10 s and would otherwise be
+re-paid on every ingest wave).
 Diseases -> disease-taxonomy pathology-tag slug (bio_toolkit.refdata.disease_taxonomy).
 Everything else -> a controlled-vocab slug.
 
@@ -14,7 +16,7 @@ from __future__ import annotations
 import functools
 import re
 
-from bio_toolkit.clients.hgnc import resolve_symbol
+from bio_toolkit.clients.hgnc_cache import resolve_symbol_cached
 
 _slug_re = re.compile(r"[^a-z0-9]+")
 
@@ -25,8 +27,11 @@ def slugify(name: str) -> str:
 
 @functools.lru_cache(maxsize=4096)
 def _gene(name: str) -> str | None:
+    # lru_cache is the in-process layer only; resolve_symbol_cached adds the
+    # persistent one, so a symbol survives across script runs. Without it every
+    # ingest wave re-paid ~3 s per gene (~10 s per non-gene phrase) to HGNC.
     try:
-        return resolve_symbol(name)
+        return resolve_symbol_cached(name)
     except Exception:
         return None
 
