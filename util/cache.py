@@ -6,7 +6,7 @@ gene-evidence cache lives at `lab/genes/`. All are OneDrive-synced and never
 git-tracked; clients write them, every project reads them. Locations are
 env-overridable (handy for tests and CI).
 
-    from bio_toolkit.util.cache import gene_cache_dir, literature_dir, pdf_corpus_dir
+    from bio_toolkit.util.cache import gene_cache_dir, literature_dir, incoming_dir
 """
 
 import os
@@ -28,24 +28,24 @@ def _genetics_root() -> Path:
 def literature_dir() -> Path:
     """Shared literature base dir = the Zotero Linked Attachment Base Directory.
 
-    Override with LITERATURE_DIR. The actual PDF corpus lives one level down in
-    `pdf_corpus_dir()` (literature/pdfs/); this base also parents the vault's
-    converted-markdown tree and any future literature siblings.
+    Override with LITERATURE_DIR. Parents the converted-markdown tree
+    (`md_corpus_dir()`), the download staging area (`incoming_dir()`), the
+    published corpus manifest, and the facts store. The PDF bytes themselves
+    live in Zotero, not here.
     """
     env = os.environ.get("LITERATURE_DIR")
     return Path(env) if env else _genetics_root() / "literature"
 
 
-def pdf_corpus_dir() -> Path:
-    """Shared PDF corpus dir (literature/pdfs/). Override with PDF_CORPUS_DIR.
+def incoming_dir() -> Path:
+    """Staging dir for freshly downloaded PDFs (literature/incoming/).
 
-    This is where Zotero (via ZotMoov) parks the linked-attachment PDFs and where
-    the bot writes new downloads — one folder, citekey-named, every project reads.
-    Sits under literature_dir() so a single Zotero base directory covers both the
-    PDFs and the converted-markdown tree.
+    The bot writes here; attach_pdfs.py uploads from here into Zotero, which owns
+    the corpus. Deliberately not a corpus: nothing reads papers from this folder,
+    and a file here has not been filed yet. Override with INCOMING_DIR.
     """
-    env = os.environ.get("PDF_CORPUS_DIR")
-    return Path(env) if env else literature_dir() / "pdfs"
+    env = os.environ.get("INCOMING_DIR")
+    return Path(env) if env else literature_dir() / "incoming"
 
 
 def gene_cache_dir() -> Path:
@@ -66,8 +66,8 @@ def gene_api_data_dir() -> Path:
 def md_corpus_dir() -> Path:
     """Converted-markdown corpus dir (literature/mds/). Override with MD_CORPUS_DIR.
 
-    Sibling of pdf_corpus_dir() under literature_dir(); Stage A writes it, the
-    extractor subagents read it.
+    Stage A writes it; the extractor subagents read it. Flat: one <citekey>.md
+    per paper, never mirroring the PDF's location.
     """
     env = os.environ.get("MD_CORPUS_DIR")
     return Path(env) if env else literature_dir() / "mds"

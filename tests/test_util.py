@@ -90,18 +90,19 @@ def test_default_dirs_resolve_by_name(monkeypatch):
     assert cache.literature_dir().name == "literature"
 
 
-def test_pdf_corpus_is_pdfs_under_literature(monkeypatch):
-    monkeypatch.delenv("PDF_CORPUS_DIR", raising=False)
+def test_incoming_dir_is_staging_under_literature(monkeypatch):
+    monkeypatch.delenv("INCOMING_DIR", raising=False)
     monkeypatch.delenv("LITERATURE_DIR", raising=False)
     monkeypatch.delenv("GENETICS_ROOT", raising=False)
-    corpus = cache.pdf_corpus_dir()
-    assert corpus.name == "pdfs"
-    assert corpus.parent == cache.literature_dir()
+    importlib.reload(cache)
+    assert cache.incoming_dir().name == "incoming"
+    assert cache.incoming_dir().parent == cache.literature_dir()
 
 
-def test_pdf_corpus_env_override(monkeypatch, tmp_path):
-    monkeypatch.setenv("PDF_CORPUS_DIR", str(tmp_path))
-    assert cache.pdf_corpus_dir() == tmp_path
+def test_incoming_dir_env_override(monkeypatch, tmp_path):
+    monkeypatch.setenv("INCOMING_DIR", str(tmp_path))
+    importlib.reload(cache)
+    assert cache.incoming_dir() == tmp_path
 
 
 def test_gene_api_data_dir_default(monkeypatch):

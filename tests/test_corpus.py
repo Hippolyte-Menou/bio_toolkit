@@ -86,3 +86,37 @@ def test_manifest_is_cached_until_reloaded(fake_corpus):
 
     assert corpus.manifest()["count"] == first["count"]   # snapshot, not live
     assert corpus.reload()["count"] == 999
+
+
+# -- conversion output resolution -------------------------------------------
+
+from pathlib import Path                                    # noqa: E402
+
+from bio_toolkit.pdf import pdf_to_md                        # noqa: E402
+
+
+def test_resolve_output_with_citekey_is_flat(tmp_path):
+    """The storage/ case: a nested PDF must still yield mds/<citekey>.md."""
+    pdf = tmp_path / "Zotero" / "storage" / "22DXJJ6Y" / "whatever.pdf"
+    out, src = pdf_to_md.resolve_output(pdf, tmp_path, tmp_path / "mds",
+                                        citekey="2005_bredrup")
+    assert out == tmp_path / "mds" / "2005_bredrup.md"
+    assert src == "2005_bredrup.pdf"
+
+
+def test_resolve_output_without_citekey_keeps_legacy_mirroring(tmp_path):
+    pdfs = tmp_path / "pdfs"
+    pdf = pdfs / "2005_bredrup.pdf"
+    pdf.parent.mkdir(parents=True)
+    pdf.write_bytes(b"%PDF-1.4\n")
+    out, src = pdf_to_md.resolve_output(pdf, pdfs, tmp_path / "mds")
+    assert out == tmp_path / "mds" / "2005_bredrup.md"
+    assert src == "2005_bredrup.pdf"
+
+
+def test_frontmatter_zotero_key_is_additive():
+    without = pdf_to_md.build_frontmatter("x.pdf", "eng")
+    with_key = pdf_to_md.build_frontmatter("x.pdf", "eng", zotero_key="22DXJJ6Y")
+    assert "zotero-key" not in without
+    assert "zotero-key: 22DXJJ6Y" in with_key
+    assert 'source-pdf: "x.pdf"' in with_key      # unchanged shape
