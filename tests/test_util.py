@@ -145,3 +145,25 @@ def test_facts_dir_env_override(monkeypatch):
     importlib.reload(cache)
     assert cache.facts_dir().as_posix() == "/tmp/custom_facts"
     assert cache.facts_db_path().as_posix() == "/tmp/custom_facts/facts.sqlite"
+
+
+def test_corpus_manifest_path_default(monkeypatch):
+    monkeypatch.setenv("LITERATURE_DIR", "/tmp/lit")
+    monkeypatch.delenv("CORPUS_MANIFEST", raising=False)
+    importlib.reload(cache)
+    p = cache.corpus_manifest_path()
+    assert p.name == "corpus_manifest.json"
+    assert p.parent == cache.literature_dir() / "cache"
+
+
+def test_corpus_manifest_env_override(monkeypatch):
+    monkeypatch.setenv("CORPUS_MANIFEST", "/tmp/m.json")
+    importlib.reload(cache)
+    assert cache.corpus_manifest_path().as_posix() == "/tmp/m.json"
+
+
+def test_orphans_dir(monkeypatch):
+    monkeypatch.setenv("LITERATURE_DIR", "/tmp/lit")
+    monkeypatch.delenv("ORPHANS_DIR", raising=False)
+    importlib.reload(cache)
+    assert cache.orphans_dir() == cache.literature_dir() / "orphans"

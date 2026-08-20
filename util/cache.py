@@ -87,3 +87,33 @@ def facts_db_path() -> Path:
     """The SQLite fact/claim store (literature/facts/facts.sqlite). Override with FACTS_DB_PATH."""
     env = os.environ.get("FACTS_DB_PATH")
     return Path(env) if env else facts_dir() / "facts.sqlite"
+
+
+def zotero_index_path() -> Path:
+    """Cache file for the Zotero citationKey -> metadata index.
+
+    Lives beside the facts store rather than in the OneDrive corpus: it is a derived
+    cache, cheap to rebuild, and it must never look like corpus content.
+    """
+    return facts_dir() / "cache" / "zotero_citekey_index.json"
+
+
+def corpus_manifest_path() -> Path:
+    """The citekey -> PDF manifest (literature/cache/corpus_manifest.json).
+
+    Zotero owns the PDF bytes; this manifest publishes where they are. Built by
+    zotero-bot/build_manifest.py, read by bio_toolkit.util.corpus. Override with
+    CORPUS_MANIFEST.
+    """
+    env = os.environ.get("CORPUS_MANIFEST")
+    return Path(env) if env else literature_dir() / "cache" / "corpus_manifest.json"
+
+
+def orphans_dir() -> Path:
+    """PDFs with no matching Zotero item, parked for manual triage.
+
+    Populated once during the corpus-single-source migration; a file landing here
+    means Zotero has no record of it, not that it is worthless.
+    """
+    env = os.environ.get("ORPHANS_DIR")
+    return Path(env) if env else literature_dir() / "orphans"
