@@ -3,7 +3,7 @@ smart_reconvert.py -- Find articles with low-quality PDF conversions and reconve
 
 Scans article notes in a references directory for:
 1. Articles with source-quality: low or abstract-only
-2. Articles with converter: opendataloader (worth upgrading to Marker)
+2. Articles converted by a fast engine (worth upgrading to Marker)
 3. Scratch files flagged with reconvert: true
 4. (--reassess) Articles with blank/unset source-quality: assess heuristically and update
 
@@ -38,6 +38,11 @@ from bio_toolkit.util.yaml import (
     parse_frontmatter_from_file,
     replace_yaml_field_simple,
 )
+
+# Converters whose output is a candidate for a Marker upgrade. "opendataloader" is
+# the retired fast engine — notes converted by it are still on disk, so it stays
+# recognised here.
+FAST_CONVERTERS = {"pdf-inspector", "opendataloader"}
 
 
 @dataclass
@@ -114,7 +119,7 @@ def find_pdf_for_citekey(
 
 
 def find_reconvert_candidates_from_notes(paths: ReconvertPaths) -> list[dict]:
-    """Scan article notes for low-quality opendataloader conversions."""
+    """Scan article notes for low-quality fast-engine conversions."""
     candidates = []
 
     if not paths.references_dir.is_dir():
@@ -130,10 +135,10 @@ def find_reconvert_candidates_from_notes(paths: ReconvertPaths) -> list[dict]:
         citekey = yaml.get("citekey", "")
         markdown_link = yaml.get("Markdown", "")
 
-        # Candidate if: low/abstract-only quality AND opendataloader converter
+        # Candidate if: low/abstract-only quality AND a fast-engine conversion
         is_candidate = (
             source_quality in ("low", "abstract-only")
-            and converter == "opendataloader"
+            and converter in FAST_CONVERTERS
         )
 
         if not is_candidate:
@@ -182,7 +187,7 @@ def find_reconvert_candidates_from_scratch(paths: ReconvertPaths) -> list[dict]:
                 "note_path": str(paths.vault_root / data.get("article_path", "")),
                 "citekey": citekey,
                 "source_quality": data.get("yaml_updates", {}).get("source-quality", "?"),
-                "converter": "opendataloader",
+                "converter": data.get("yaml_updates", {}).get("converter", "?"),
                 "extraction_status": data.get("yaml_updates", {}).get("extraction-status", "?"),
                 "pdf_path": str(pdf_path) if pdf_path else None,
                 "source": "scratch-file",
@@ -238,7 +243,7 @@ def assess_markdown_quality(md_path: Path | None) -> str:
 
 
 def find_unassessed_articles(paths: ReconvertPaths) -> list[dict]:
-    """Find articles with blank/unset source-quality and opendataloader converter."""
+    """Find articles with blank/unset source-quality and a fast-engine converter."""
     unassessed = []
 
     if not paths.references_dir.is_dir():
@@ -250,7 +255,7 @@ def find_unassessed_articles(paths: ReconvertPaths) -> list[dict]:
         yaml = parse_yaml_frontmatter(note_path)
 
         converter = yaml.get("converter", "")
-        if converter != "opendataloader":
+        if converter not in FAST_CONVERTERS:
             continue
 
         source_quality = yaml.get("source-quality", "").lower()
@@ -281,6 +286,7 @@ def find_unassessed_articles(paths: ReconvertPaths) -> list[dict]:
                 "citekey": citekey,
                 "md_path": str(md_path) if md_path else None,
                 "pdf_path": str(pdf_path) if pdf_path else None,
+                "converter": converter,
             }
         )
 
@@ -455,7 +461,7 @@ def main(argv: list[str] | None = None):
                             "note_path": a["note_path"],
                             "citekey": a["citekey"],
                             "source_quality": quality,
-                            "converter": "opendataloader",
+                            "converter": a.get("converter", ""),
                             "extraction_status": "extracted",
                             "pdf_path": a["pdf_path"],
                             "source": "reassess",

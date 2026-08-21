@@ -97,9 +97,14 @@ def test_find_pdf_none_for_empty_citekey(tmp_path):
 
 def test_find_candidates_from_notes(tmp_path):
     paths = _make_paths(tmp_path)
-    # a candidate: low quality + opendataloader
+    # a candidate: low quality + the current fast engine
     (paths.references_dir / "art1.md").write_text(
-        "---\nsource-quality: low\nconverter: opendataloader\ncitekey: Munier2002\n---\nbody",
+        "---\nsource-quality: low\nconverter: pdf-inspector\ncitekey: Munier2002\n---\nbody",
+        encoding="utf-8",
+    )
+    # also a candidate: the retired fast engine, still on disk in older notes
+    (paths.references_dir / "art0.md").write_text(
+        "---\nsource-quality: low\nconverter: opendataloader\ncitekey: Legacy1999\n---\nbody",
         encoding="utf-8",
     )
     # not a candidate: high quality
@@ -113,9 +118,8 @@ def test_find_candidates_from_notes(tmp_path):
         encoding="utf-8",
     )
     cands = sr.find_reconvert_candidates_from_notes(paths)
-    assert len(cands) == 1
-    assert cands[0]["citekey"] == "Munier2002"
-    assert cands[0]["source"] == "note-scan"
+    assert {c["citekey"] for c in cands} == {"Munier2002", "Legacy1999"}
+    assert all(c["source"] == "note-scan" for c in cands)
 
 
 def test_find_candidates_missing_references_dir(tmp_path, capsys):

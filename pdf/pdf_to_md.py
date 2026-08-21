@@ -1,7 +1,7 @@
 """
 pdf_to_md.py -- Convert PDFs to markdown.
 
-Default engine: opendataloader-pdf (fast, rule-based, ~0.05s/page).
+Default engine: pdf-inspector (fast, rule-based Rust, no OCR).
 Quality override: Marker (ML-based, better tables/layout, ~54s/page on CPU).
 
 Converts scientific PDFs from an input directory into clean markdown files in
@@ -12,15 +12,21 @@ Ported from the vault's ``pdf-conversion/pdf_to_md.py``. The original hard-coded
 the vault's ``_assets/pdfs`` / ``_assets/pdfs-md`` layout; here the input and
 output roots are explicit arguments so the converter is reusable.
 
-The heavyweight converters (OpenDataLoader, Marker) are imported lazily inside
-the conversion functions so this module imports cleanly without them installed.
+The converters (pdf-inspector, Marker) are imported lazily inside the conversion
+functions so this module imports cleanly without them installed. Install the fast
+engine with ``python -m pip install pdf-inspector`` (PyPI ships prebuilt wheels,
+so no Rust toolchain is needed).
+
+Images are NOT written by default: the old opendataloader runs filled the corpus
+with a ``<stem>_images/`` folder beside almost every note. Pass ``--images`` to
+write them (Marker only — pdf-inspector extracts text and never images).
 
 Usage:
     python -m bio_toolkit.pdf.pdf_to_md <path> --pdfs-dir IN --output-dir OUT
     python -m bio_toolkit.pdf.pdf_to_md <path> ... --marker          # high-quality (Marker ML)
     python -m bio_toolkit.pdf.pdf_to_md <path> ... --topic X         # tag output
     python -m bio_toolkit.pdf.pdf_to_md <path> ... --force           # reconvert existing
-    python -m bio_toolkit.pdf.pdf_to_md <path> ... --disable-images  # skip image extraction
+    python -m bio_toolkit.pdf.pdf_to_md <path> ... --images           # write images (Marker)
 """
 
 import argparse
@@ -68,13 +74,28 @@ def build_frontmatter(
     source_relative: str,
     converter: str,
     topic: str | None = None,
+    pdf_type: str | None = None,
+    zotero_key: str | None = None,
 ) -> str:
-    """Build YAML frontmatter for a converted markdown file."""
+    """Build YAML frontmatter for a converted markdown file.
+
+    *pdf_type* is pdf-inspector's classification (text_based / scanned /
+    image_based / mixed); a scanned PDF converts to little or no text, so
+    recording it lets downstream tools spot conversions worth redoing.
+    """
     lines = [
         "---",
         f'source-pdf: "{source_relative}"',
         f"converted: {date.today().isoformat()}",
         f"converter: {converter}",
+    ]
+    if zotero_key:
+        # Where the bytes actually live. source-pdf stays citekey-shaped so the
+        # 14,982 markdown files written before the corpus moved stay valid.
+        lines.append(f"zotero-key: {zotero_key}")
+    if pdf_type:
+        lines.append(f"pdf-type: {pdf_type}")
+    lines += [
         "tags:",
         "  - source/pdf-conversion",
     ]
@@ -94,6 +115,22 @@ def compute_output_path(pdf_path: Path, pdfs_dir: Path, output_dir: Path) -> Pat
     return output_dir / relative.with_suffix(".md")
 
 
+def resolve_output(pdf_path: Path, pdfs_dir: Path, output_dir: Path,
+                   citekey: str | None = None) -> tuple[Path, str]:
+    """Return (output_path, source_relative) for a conversion.
+
+    With *citekey* the answer comes from identity: mds/<citekey>.md and a
+    source-pdf of <citekey>.pdf. Without it, both are derived from where the PDF
+    sits under *pdfs_dir* -- the legacy behaviour, correct only when the corpus
+    is a flat citekey-named tree. Under Zotero's storage/ it is not: paths there
+    are storage/<ITEMKEY>/<file>.pdf, which would yield mds/<ITEMKEY>/<file>.md.
+    """
+    if citekey:
+        return output_dir / f"{citekey}.md", f"{citekey}.pdf"
+    return (compute_output_path(pdf_path, pdfs_dir, output_dir),
+            compute_source_relative(pdf_path, pdfs_dir))
+
+
 def compute_source_relative(pdf_path: Path, pdfs_dir: Path) -> str:
     """Compute the source-pdf field value (relative to *pdfs_dir*)."""
     try:
@@ -102,28 +139,34 @@ def compute_source_relative(pdf_path: Path, pdfs_dir: Path) -> str:
         return pdf_path.name
 
 
-# -- OpenDataLoader engine ----------------------------------------------------
+# -- pdf-inspector engine -----------------------------------------------------
+
+CONVERTER_NAME = "pdf-inspector"
 
 KILL_GRACE = 15.0     # seconds allowed for the reaper / the worker to actually die
 
 
-def _odl_convert(input_path: str, output_dir: str) -> None:
-    """The bare OpenDataLoader call. Module-level so it can be spawned (Windows)."""
-    from opendataloader_pdf import convert
+def _inspector_convert(input_path: str) -> dict:
+    """The bare pdf-inspector call. Module-level so the worker can import it.
 
-    convert(input_path=input_path, output_dir=output_dir, format="markdown", quiet=True)
+    Returns ``{"pdf_type": str, "markdown": str}``. ``pdf_inspector`` is a Rust
+    extension imported lazily so this module imports cleanly without it.
+    """
+    import pdf_inspector
+
+    res = pdf_inspector.process_pdf(input_path)
+    return {"pdf_type": getattr(res, "pdf_type", None) or "",
+            "markdown": getattr(res, "markdown", None) or ""}
 
 
 def _kill_process_tree(pid: int) -> None:
     """Kill a process and its descendants.
 
-    OpenDataLoader shells out to `java -jar`, so terminating the Python worker
-    alone would orphan the JVM — which is the process actually burning the time.
+    pdf-inspector runs in-process (no child processes), so killing the worker is
+    normally enough; this is the fallback for when it does not die on its own.
     """
     if sys.platform == "win32":
         try:
-            # /T can sit for a minute on an unresponsive JVM; /F has already been
-            # issued by then, so don't let the reaper outlast the work it replaced.
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
                            capture_output=True, check=False, timeout=KILL_GRACE)
         except subprocess.TimeoutExpired:
@@ -138,28 +181,29 @@ def _kill_process_tree(pid: int) -> None:
                 pass
 
 
-def _convert_with_timeout(input_path: str, output_dir: str, timeout: float) -> None:
-    """Run the OpenDataLoader conversion in a child process, bounded by *timeout*.
+def _convert_with_timeout(input_path: str, result_path: str, timeout: float) -> dict:
+    """Run the pdf-inspector conversion in a child process, bounded by *timeout*.
 
-    The library gives no timeout hook (it calls subprocess.run on the jar with none),
-    so isolation in a killable process is the only way to bound a pathological PDF.
-    Raises TimeoutError when the budget is exceeded.
+    The conversion is a single blocking call into a Rust extension, so it cannot be
+    interrupted in-process; isolation in a killable process is the only way to bound
+    a pathological PDF. Raises TimeoutError when the budget is exceeded.
 
     A subprocess, not multiprocessing: `spawn` re-imports the parent's __main__, so a
     caller without a main guard would recursively re-run itself.
+
+    The worker writes ``{"pdf_type", "markdown"}`` JSON to *result_path*; this
+    function reads it back and returns it.
     """
-    cmd = [sys.executable, "-m", "bio_toolkit.pdf._odl_worker", input_path, output_dir]
+    cmd = [sys.executable, "-m", "bio_toolkit.pdf._pdfi_worker", input_path, result_path]
     kwargs = {} if sys.platform == "win32" else {"start_new_session": True}
-    # Output goes to a file, not a pipe: the JVM inherits a pipe handle and the parent
-    # would then block draining it long after the tree was killed.
+    # Output goes to a file, not a pipe: a pipe leaves the parent blocked on drain
+    # if anything the worker spawned outlives the kill.
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as log:
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,   # never read a console
                                 stdout=log, stderr=subprocess.STDOUT, **kwargs)
         try:
             proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            # The worker joined a kill-on-close job, so killing it reaps the JVM too;
-            # the process-tree walk is only the fallback (and is far slower).
             proc.kill()
             try:
                 proc.wait(timeout=KILL_GRACE)
@@ -171,29 +215,33 @@ def _convert_with_timeout(input_path: str, output_dir: str, timeout: float) -> N
             raise RuntimeError(
                 f"conversion worker exited {proc.returncode}: {log.read().strip()[-500:]}")
 
+    return json.loads(Path(result_path).read_text(encoding="utf-8"))
 
-def convert_single_opendataloader(
+
+def convert_single_inspector(
     pdf_path: Path,
     pdfs_dir: Path,
     output_dir: Path,
     topic: str | None = None,
     force: bool = False,
-    disable_images: bool = False,
+    write_images: bool = False,
     timeout: float | None = None,
+    citekey: str | None = None,
+    zotero_key: str | None = None,
 ) -> dict:
-    """Convert a single PDF using opendataloader-pdf (fast, rule-based).
+    """Convert a single PDF using pdf-inspector (fast, rule-based, no OCR).
 
-    ``opendataloader_pdf`` is imported lazily so importing this module does not
-    require the heavyweight converter.
+    *timeout* (seconds) bounds the conversion: past it the worker is killed and the
+    result comes back as a failure with ``timed_out`` set. Left None, the call runs
+    in-process and can block indefinitely — a real corpus contains a few PDFs that
+    never finish.
 
-    *timeout* (seconds) bounds the conversion: past it the worker and its JVM are
-    killed and the result comes back as a failure with ``timed_out`` set. Left None,
-    the call runs in-process and can block indefinitely — a real corpus contains a
-    few PDFs that never finish.
+    *write_images* is accepted for signature parity with the Marker engine;
+    pdf-inspector extracts text only, so there are never images to write.
     """
     result = {"path": str(pdf_path), "success": False, "error": None,
               "skipped": False, "timed_out": False}
-    output_path = compute_output_path(pdf_path, pdfs_dir, output_dir)
+    output_path, source_rel = resolve_output(pdf_path, pdfs_dir, output_dir, citekey)
 
     if output_path.exists() and not force:
         logger.info("Skipped (already exists): %s", pdf_path.name)
@@ -202,63 +250,37 @@ def convert_single_opendataloader(
 
     tmp_dir = None
     try:
-        logger.info("Converting (opendataloader): %s", pdf_path.name)
-        tmp_dir = tempfile.mkdtemp(prefix="odl_")
+        logger.info("Converting (%s): %s", CONVERTER_NAME, pdf_path.name)
+        tmp_dir = tempfile.mkdtemp(prefix="pdfi_")
 
         safe_path = _safe_copy(pdf_path, tmp_dir) or pdf_path
 
-        # opendataloader default output is JSON containing markdown content.
-        # We request markdown format and extract from the response.
         if timeout is None:
-            _odl_convert(str(safe_path), tmp_dir)
+            converted = _inspector_convert(str(safe_path))
         else:
-            _convert_with_timeout(str(safe_path), tmp_dir, timeout)
+            converted = _convert_with_timeout(
+                str(safe_path), str(Path(tmp_dir) / "result.json"), timeout)
 
-        # Find the generated output file (may be .md or .json depending on version)
-        out_files = [f for f in Path(tmp_dir).iterdir() if f.is_file() and f.suffix in {".md", ".json"}]
-        if not out_files:
-            raise FileNotFoundError("opendataloader produced no output")
-
-        raw = out_files[0].read_text(encoding="utf-8")
-
-        # If the output is JSON-wrapped markdown, extract the content
-        if raw.lstrip().startswith("{"):
-            data = json.loads(raw)
-            raw_text = data.get("formats", {}).get("markdown", {}).get("content", "")
-            if not raw_text:
-                # Try other format keys
-                for fmt in data.get("formats", {}).values():
-                    if isinstance(fmt, dict) and "content" in fmt:
-                        raw_text = fmt["content"]
-                        break
-            if not raw_text:
-                raise ValueError("Could not extract markdown content from JSON output")
-        else:
-            raw_text = raw
+        pdf_type = converted.get("pdf_type") or None
+        raw_text = converted.get("markdown") or ""
+        if not raw_text.strip():
+            # A scanned PDF has no text layer; pdf-inspector does no OCR, so this is
+            # a real failure for the fast path -- Marker is the fallback.
+            raise ValueError(f"no text extracted (pdf_type={pdf_type or 'unknown'})")
 
         # Build final content with frontmatter
-        source_rel = compute_source_relative(pdf_path, pdfs_dir)
-        frontmatter = build_frontmatter(source_rel, "opendataloader", topic)
+        frontmatter = build_frontmatter(source_rel, CONVERTER_NAME, topic, pdf_type,
+                                        zotero_key=zotero_key)
         content = frontmatter + "\n\n" + raw_text
 
         # Write markdown
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(content, encoding="utf-8")
 
-        # Copy images if any were extracted (opendataloader puts them in <stem>_images/)
-        if not disable_images:
-            tmp_images_dir = Path(tmp_dir) / (out_files[0].stem + "_images")
-            if tmp_images_dir.is_dir():
-                images_dir = output_path.parent / (output_path.stem + "_images")
-                images_dir.mkdir(parents=True, exist_ok=True)
-                for img in tmp_images_dir.iterdir():
-                    if img.is_file():
-                        shutil.copy2(str(img), str(images_dir / img.name))
-                        logger.debug("Saved image: %s", img.name)
-
         logger.info("Converted: %s -> %s", pdf_path.name, output_path)
         result["success"] = True
         result["output"] = str(output_path)
+        result["pdf_type"] = pdf_type
 
     except TimeoutError as e:
         logger.error("Timed out converting %s: %s", pdf_path.name, e)
@@ -286,16 +308,21 @@ def convert_single_marker(
     text_from_rendered,
     topic: str | None = None,
     force: bool = False,
-    disable_images: bool = False,
+    write_images: bool = False,
+    citekey: str | None = None,
+    zotero_key: str | None = None,
 ) -> dict:
     """Convert a single PDF using Marker (ML-based, high quality).
+
+    Images are written only when *write_images* is set; the default keeps the
+    output tree free of ``<stem>_images/`` folders.
 
     The Marker *converter* and *text_from_rendered* callables are passed in by
     the caller (loaded lazily in ``main``), so this function has no hard import
     of the heavyweight ML package.
     """
     result = {"path": str(pdf_path), "success": False, "error": None, "skipped": False}
-    output_path = compute_output_path(pdf_path, pdfs_dir, output_dir)
+    output_path, source_rel = resolve_output(pdf_path, pdfs_dir, output_dir, citekey)
 
     if output_path.exists() and not force:
         logger.info("Skipped (already exists): %s", pdf_path.name)
@@ -311,8 +338,8 @@ def convert_single_marker(
         text, _, images = text_from_rendered(rendered)
 
         # Build final content with frontmatter
-        source_rel = compute_source_relative(pdf_path, pdfs_dir)
-        frontmatter = build_frontmatter(source_rel, "marker", topic)
+        frontmatter = build_frontmatter(source_rel, "marker", topic,
+                                        zotero_key=zotero_key)
         content = frontmatter + "\n\n" + text
 
         # Write markdown
@@ -320,7 +347,7 @@ def convert_single_marker(
         output_path.write_text(content, encoding="utf-8")
 
         # Write images if any
-        if images and not disable_images:
+        if images and write_images:
             images_dir = output_path.parent / (output_path.stem + "_images")
             images_dir.mkdir(parents=True, exist_ok=True)
             for img_name, img_data in images.items():
@@ -360,7 +387,7 @@ def collect_pdfs(path: Path) -> list[Path]:
 
 def main(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(
-        description="Convert PDFs to markdown. Default: opendataloader (fast). Use --marker for ML quality.",
+        description="Convert PDFs to markdown. Default: pdf-inspector (fast). Use --marker for ML quality.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("path", help="Path to a PDF file or folder of PDFs")
@@ -377,7 +404,7 @@ def main(argv: list[str] | None = None):
     parser.add_argument(
         "--marker",
         action="store_true",
-        help="Use Marker (ML-based) instead of opendataloader (rule-based)",
+        help="Use Marker (ML-based) instead of pdf-inspector (rule-based)",
     )
     parser.add_argument(
         "--topic",
@@ -390,16 +417,17 @@ def main(argv: list[str] | None = None):
         help="Reconvert even if markdown already exists",
     )
     parser.add_argument(
-        "--disable-images",
+        "--images",
         action="store_true",
-        help="Skip image extraction from PDFs",
+        help="Write extracted images to <stem>_images/ (Marker engine only). "
+             "Off by default -- notes are text-only.",
     )
     parser.add_argument(
         "--timeout",
         type=float,
         default=None,
-        help="Per-PDF conversion budget in seconds (opendataloader engine); "
-             "the worker and its JVM are killed past it. Default: unbounded",
+        help="Per-PDF conversion budget in seconds (pdf-inspector engine); "
+             "the worker is killed past it. Default: unbounded",
     )
     args = parser.parse_args(argv)
 
@@ -426,7 +454,7 @@ def main(argv: list[str] | None = None):
         converter = PdfConverter(artifact_dict=create_model_dict())
         logger.info("Models loaded.")
     else:
-        logger.info("Using opendataloader (fast mode)")
+        logger.info("Using %s (fast mode)", CONVERTER_NAME)
 
     # Convert
     results = []
@@ -440,22 +468,22 @@ def main(argv: list[str] | None = None):
                 text_from_rendered,
                 topic=args.topic,
                 force=args.force,
-                disable_images=args.disable_images,
+                write_images=args.images,
             )
         else:
-            r = convert_single_opendataloader(
+            r = convert_single_inspector(
                 pdf,
                 pdfs_dir,
                 output_dir,
                 topic=args.topic,
                 force=args.force,
-                disable_images=args.disable_images,
+                write_images=args.images,
                 timeout=args.timeout,
             )
         results.append(r)
 
     # Summary
-    engine = "marker" if use_marker else "opendataloader"
+    engine = "marker" if use_marker else CONVERTER_NAME
     successes = [r for r in results if r["success"]]
     skipped = [r for r in results if r["skipped"]]
     failures = [r for r in results if not r["success"] and not r["skipped"]]

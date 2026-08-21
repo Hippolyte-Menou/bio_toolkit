@@ -15,15 +15,17 @@ from bio_toolkit.pdf import pdf_to_md
 # --- frontmatter ---
 
 def test_build_frontmatter_basic():
-    fm = pdf_to_md.build_frontmatter("articles/x.pdf", "opendataloader")
+    fm = pdf_to_md.build_frontmatter("articles/x.pdf", "pdf-inspector")
     assert fm.startswith("---")
     assert fm.endswith("---")
     assert 'source-pdf: "articles/x.pdf"' in fm
-    assert "converter: opendataloader" in fm
+    assert "converter: pdf-inspector" in fm
     assert f"converted: {date.today().isoformat()}" in fm
     assert "  - source/pdf-conversion" in fm
     # no topic line when topic omitted
     assert "topic/" not in fm
+    # no pdf-type line when the engine didn't classify
+    assert "pdf-type:" not in fm
 
 
 def test_build_frontmatter_with_topic():
@@ -116,9 +118,26 @@ def test_safe_copy_sanitizes_unicode_dash(tmp_path):
     assert out.exists()
 
 
-# --- convert_single_opendataloader with the converter mocked ---
+# --- convert_single_inspector with the converter mocked ---
 
-def test_convert_opendataloader_skips_existing(tmp_path, monkeypatch):
+def _fake_pdf_inspector(monkeypatch, markdown, pdf_type="text_based"):
+    """Install a stub ``pdf_inspector`` module returning *markdown* / *pdf_type*."""
+    import sys
+    import types
+
+    fake = types.ModuleType("pdf_inspector")
+
+    class _Result:
+        def __init__(self):
+            self.markdown = markdown
+            self.pdf_type = pdf_type
+
+    fake.process_pdf = lambda path: _Result()
+    monkeypatch.setitem(sys.modules, "pdf_inspector", fake)
+    return fake
+
+
+def test_convert_inspector_skips_existing(tmp_path, monkeypatch):
     pdfs_dir = tmp_path / "pdfs"
     out_dir = tmp_path / "out"
     pdf = pdfs_dir / "p.pdf"
@@ -129,77 +148,57 @@ def test_convert_opendataloader_skips_existing(tmp_path, monkeypatch):
     existing.parent.mkdir(parents=True)
     existing.write_text("already")
 
-    # The lazy `from opendataloader_pdf import convert` runs before the skip
-    # check, so stub the module; convert must NOT be invoked on the skip path.
     import sys
     import types
 
-    fake = types.ModuleType("opendataloader_pdf")
+    fake = types.ModuleType("pdf_inspector")
 
     def _should_not_run(*a, **k):
-        raise AssertionError("convert should not be called when output exists")
+        raise AssertionError("process_pdf should not be called when output exists")
 
-    fake.convert = _should_not_run
-    monkeypatch.setitem(sys.modules, "opendataloader_pdf", fake)
+    fake.process_pdf = _should_not_run
+    monkeypatch.setitem(sys.modules, "pdf_inspector", fake)
 
-    res = pdf_to_md.convert_single_opendataloader(pdf, pdfs_dir, out_dir, force=False)
+    res = pdf_to_md.convert_single_inspector(pdf, pdfs_dir, out_dir, force=False)
     assert res["skipped"] is True
     assert res["success"] is False
 
 
-def test_convert_opendataloader_success_mocked(tmp_path, monkeypatch):
+def test_convert_inspector_success_mocked(tmp_path, monkeypatch):
     pdfs_dir = tmp_path / "pdfs"
     out_dir = tmp_path / "out"
     pdf = pdfs_dir / "articles" / "p.pdf"
     pdf.parent.mkdir(parents=True)
     pdf.write_bytes(b"%PDF")
 
-    # Fake opendataloader_pdf module: writes a markdown file into output_dir
-    import sys
-    import types
+    _fake_pdf_inspector(monkeypatch, "# Body\n\nReal content here.")
 
-    fake = types.ModuleType("opendataloader_pdf")
-
-    def fake_convert(input_path, output_dir, format, quiet):
-        Path(output_dir, "p.md").write_text("# Body\n\nReal content here.", encoding="utf-8")
-
-    fake.convert = fake_convert
-    monkeypatch.setitem(sys.modules, "opendataloader_pdf", fake)
-
-    res = pdf_to_md.convert_single_opendataloader(pdf, pdfs_dir, out_dir)
+    res = pdf_to_md.convert_single_inspector(pdf, pdfs_dir, out_dir)
     assert res["success"] is True
+    assert res["pdf_type"] == "text_based"
     out_file = out_dir / "articles" / "p.md"
     assert out_file.is_file()
     content = out_file.read_text(encoding="utf-8")
     assert content.startswith("---")
-    assert "converter: opendataloader" in content
+    assert "converter: pdf-inspector" in content
+    assert "pdf-type: text_based" in content
     assert "Real content here." in content
 
 
-def test_convert_opendataloader_json_wrapped(tmp_path, monkeypatch):
+def test_convert_inspector_empty_text_is_a_failure(tmp_path, monkeypatch):
+    """A scanned PDF yields no text (pdf-inspector does no OCR) -- don't write a stub."""
     pdfs_dir = tmp_path / "pdfs"
     out_dir = tmp_path / "out"
     pdf = pdfs_dir / "p.pdf"
     pdf.parent.mkdir(parents=True)
     pdf.write_bytes(b"%PDF")
 
-    import json as _json
-    import sys
-    import types
+    _fake_pdf_inspector(monkeypatch, "   \n", pdf_type="scanned")
 
-    fake = types.ModuleType("opendataloader_pdf")
-
-    def fake_convert(input_path, output_dir, format, quiet):
-        payload = {"formats": {"markdown": {"content": "JSON-wrapped markdown body"}}}
-        Path(output_dir, "p.json").write_text(_json.dumps(payload), encoding="utf-8")
-
-    fake.convert = fake_convert
-    monkeypatch.setitem(sys.modules, "opendataloader_pdf", fake)
-
-    res = pdf_to_md.convert_single_opendataloader(pdf, pdfs_dir, out_dir)
-    assert res["success"] is True
-    content = (out_dir / "p.md").read_text(encoding="utf-8")
-    assert "JSON-wrapped markdown body" in content
+    res = pdf_to_md.convert_single_inspector(pdf, pdfs_dir, out_dir)
+    assert res["success"] is False
+    assert "scanned" in res["error"]
+    assert not (out_dir / "p.md").exists()
 
 
 # --- convert_single_marker with injected (mock) converter callables ---
@@ -226,7 +225,8 @@ def test_convert_marker_success_mocked(tmp_path):
         return "Marker body text", {}, {"fig1.png": _FakeImage(b"PNGDATA")}
 
     res = pdf_to_md.convert_single_marker(
-        pdf, pdfs_dir, out_dir, fake_converter, fake_text_from_rendered
+        pdf, pdfs_dir, out_dir, fake_converter, fake_text_from_rendered,
+        write_images=True,
     )
     assert res["success"] is True
     out_file = out_dir / "p.md"
@@ -237,7 +237,8 @@ def test_convert_marker_success_mocked(tmp_path):
     assert (out_dir / "p_images" / "fig1.png").read_bytes() == b"PNGDATA"
 
 
-def test_convert_marker_disable_images(tmp_path):
+def test_convert_marker_writes_no_images_by_default(tmp_path):
+    """Images are opt-in: the default leaves no <stem>_images/ folder behind."""
     pdfs_dir = tmp_path / "pdfs"
     out_dir = tmp_path / "out"
     pdf = pdfs_dir / "p.pdf"
@@ -250,7 +251,6 @@ def test_convert_marker_disable_images(tmp_path):
         out_dir,
         lambda p: None,
         lambda r: ("text", {}, {"fig.png": _FakeImage(b"X")}),
-        disable_images=True,
     )
     assert res["success"] is True
     assert not (out_dir / "p_images").exists()
@@ -307,14 +307,14 @@ def test_convert_with_timeout_kills_the_worker(monkeypatch):
 
 def test_convert_single_reports_timed_out(tmp_path, monkeypatch):
     """A timed-out PDF comes back as a failure flagged timed_out, not an exception."""
-    def _boom(input_path, output_dir, timeout):
+    def _boom(input_path, result_path, timeout):
         raise TimeoutError(f"conversion exceeded {timeout:g}s")
 
     monkeypatch.setattr(pdf_to_md, "_convert_with_timeout", _boom)
     pdf = tmp_path / "slow.pdf"
     pdf.write_bytes(b"%PDF fake")
 
-    result = pdf_to_md.convert_single_opendataloader(
+    result = pdf_to_md.convert_single_inspector(
         pdf, tmp_path, tmp_path / "out", timeout=5)
 
     assert result["timed_out"] is True
@@ -325,13 +325,17 @@ def test_convert_single_reports_timed_out(tmp_path, monkeypatch):
 def test_convert_single_without_timeout_runs_in_process(tmp_path, monkeypatch):
     """timeout=None keeps the old in-process call — no subprocess overhead."""
     calls = []
-    monkeypatch.setattr(pdf_to_md, "_odl_convert",
-                        lambda i, o: calls.append((i, o)))
+
+    def _record(input_path):
+        calls.append(input_path)
+        return {"pdf_type": "text_based", "markdown": "body"}
+
+    monkeypatch.setattr(pdf_to_md, "_inspector_convert", _record)
     monkeypatch.setattr(pdf_to_md, "_convert_with_timeout",
                         lambda *a: pytest.fail("must not spawn a worker"))
     pdf = tmp_path / "p.pdf"
     pdf.write_bytes(b"%PDF fake")
 
-    pdf_to_md.convert_single_opendataloader(pdf, tmp_path, tmp_path / "out")
+    pdf_to_md.convert_single_inspector(pdf, tmp_path, tmp_path / "out")
 
     assert len(calls) == 1
