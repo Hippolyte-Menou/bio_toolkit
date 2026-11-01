@@ -117,3 +117,15 @@ def orphans_dir() -> Path:
     """
     env = os.environ.get("ORPHANS_DIR")
     return Path(env) if env else literature_dir() / "orphans"
+
+
+def zotero_data_dir() -> Path:
+    """Zotero's data directory (<root>/zotero/). Override with ZOTERO_DATA_DIR.
+
+    Lives inside the Genetics root so it travels with OneDrive. zotero.sqlite is
+    excluded from sync -- each machine keeps its own database rebuilt by Zotero
+    sync -- while storage/ is shared, keyed by item keys that are identical on
+    every machine.
+    """
+    env = os.environ.get("ZOTERO_DATA_DIR")
+    return Path(env) if env else _genetics_root() / "zotero"

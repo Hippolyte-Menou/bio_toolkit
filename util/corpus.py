@@ -17,7 +17,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Iterator
 
-from bio_toolkit.util.cache import corpus_manifest_path, md_corpus_dir
+from bio_toolkit.util.cache import _genetics_root, corpus_manifest_path, md_corpus_dir
 
 
 @dataclass(frozen=True)
@@ -53,10 +53,12 @@ def reload() -> dict:
 def data_dir() -> Path:
     """The Zotero data directory the manifest was built against.
 
-    Stored absolute, with entry paths relative to it, so moving the data
-    directory only changes this one value.
+    Recorded relative to the Genetics root, so one manifest in OneDrive resolves
+    on every machine whatever its Windows username. Older manifests carry an
+    absolute path, which is still honoured.
     """
-    return Path(manifest()["data_dir"])
+    recorded = Path(manifest()["data_dir"])
+    return recorded if recorded.is_absolute() else _genetics_root() / recorded
 
 
 def pdf_for(citekey: str) -> Path | None:

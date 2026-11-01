@@ -120,3 +120,22 @@ def test_frontmatter_zotero_key_is_additive():
     assert "zotero-key" not in without
     assert "zotero-key: 22DXJJ6Y" in with_key
     assert 'source-pdf: "x.pdf"' in with_key      # unchanged shape
+
+
+def test_relative_data_dir_resolves_against_the_genetics_root(fake_corpus, monkeypatch):
+    """One manifest in OneDrive must resolve on machines with different usernames."""
+    path = fake_corpus / "corpus_manifest.json"
+    m = json.loads(path.read_text())
+    m["data_dir"] = "Zotero"                      # root-relative, as build_manifest now writes
+    path.write_text(json.dumps(m), encoding="utf-8")
+    monkeypatch.setenv("GENETICS_ROOT", str(fake_corpus))
+    corpus.manifest.cache_clear()
+    assert corpus.data_dir() == fake_corpus / "Zotero"
+    assert corpus.pdf_for("2001_alpha").is_file()
+
+
+def test_zotero_data_dir_defaults_inside_the_root(monkeypatch, tmp_path):
+    from bio_toolkit.util import cache
+    monkeypatch.delenv("ZOTERO_DATA_DIR", raising=False)
+    monkeypatch.setenv("GENETICS_ROOT", str(tmp_path))
+    assert cache.zotero_data_dir() == tmp_path / "zotero"
