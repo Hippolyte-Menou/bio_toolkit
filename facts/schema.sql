@@ -85,6 +85,26 @@ CREATE TABLE IF NOT EXISTS citations (
 );
 CREATE INDEX IF NOT EXISTS ix_citations_cited ON citations(cited_id);
 
+-- Reducer verdicts, keyed by cluster CONTENT ---------------------------------
+-- A candidate cluster is DERIVED, not stored: block_dedup re-derives it from the raw
+-- facts every wave. So a reducer REJECTION had nowhere to live, and the same cluster
+-- was re-proposed forever — with `--limit N` the wave window could never advance past
+-- a run of rejects. Keying on a hash of the member fact ids (not on the positional
+-- cluster_id, which is not stable across runs) retires a rejected group for good,
+-- while a group that GAINS a member hashes differently and is proposed afresh, which
+-- is correct: a new member can change the judgement.
+CREATE TABLE IF NOT EXISTS cluster_verdicts (
+  signature   TEXT PRIMARY KEY,                       -- sha256 of the sorted member fact ids
+  verdict     TEXT NOT NULL,                          -- merged | rejected
+  entity_type TEXT,
+  entity_id   TEXT,
+  n_facts     INTEGER,
+  claim_id    INTEGER REFERENCES claims(id),          -- set when verdict = 'merged'
+  run_id      TEXT,
+  decided_at  TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_cluster_verdicts_verdict ON cluster_verdicts(verdict);
+
 -- Audit of the chase (why we concluded an origin) ----------------------------
 CREATE TABLE IF NOT EXISTS provenance_log (
   id                 INTEGER PRIMARY KEY,

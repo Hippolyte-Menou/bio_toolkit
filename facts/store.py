@@ -208,6 +208,49 @@ class FactStore:
             "WHERE a.claim_id = ? ORDER BY (p.year IS NULL), p.year ASC, p.id",
             (claim_id,)).fetchall()
 
+    # -- cluster verdicts (reduce-stage idempotence) ------------------------
+    @staticmethod
+    def cluster_signature(fact_ids) -> str:
+        """Content identity of a candidate cluster: sha256 over its sorted member ids.
+
+        Order- and cluster_id-independent on purpose. block_dedup numbers clusters by
+        position, which shifts whenever the raw pool changes, so the positional id
+        cannot be a durable key for "we already judged this group".
+        """
+        ids = ",".join(str(int(i)) for i in sorted(set(int(i) for i in fact_ids)))
+        return hashlib.sha256(ids.encode("utf-8")).hexdigest()
+
+    def record_cluster_verdict(self, signature: str, verdict: str, *,
+                               entity_type: str | None = None,
+                               entity_id: str | None = None,
+                               n_facts: int | None = None,
+                               claim_id: int | None = None,
+                               run_id: str | None = None) -> None:
+        """Persist 'merged' or 'rejected' for a cluster signature (last write wins)."""
+        self.conn.execute(
+            "INSERT INTO cluster_verdicts (signature, verdict, entity_type, entity_id, "
+            "n_facts, claim_id, run_id, decided_at) VALUES (?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(signature) DO UPDATE SET verdict = excluded.verdict, "
+            "claim_id = excluded.claim_id, run_id = excluded.run_id, "
+            "decided_at = excluded.decided_at",
+            (signature, verdict, entity_type, entity_id, n_facts, claim_id,
+             run_id, now_iso()))
+
+    def get_cluster_verdict(self, signature: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM cluster_verdicts WHERE signature = ?", (signature,)).fetchone()
+
+    def cluster_signatures(self, *verdicts: str) -> set[str]:
+        """Signatures already judged. No args = every verdict on record."""
+        if verdicts:
+            marks = ", ".join("?" for _ in verdicts)
+            rows = self.conn.execute(
+                f"SELECT signature FROM cluster_verdicts WHERE verdict IN ({marks})",
+                verdicts).fetchall()
+        else:
+            rows = self.conn.execute("SELECT signature FROM cluster_verdicts").fetchall()
+        return {r["signature"] for r in rows}
+
     # -- citations ---------------------------------------------------------
     def add_citation(self, citing_id: int, cited_id: int, source: str = "openalex") -> None:
         self.conn.execute(
