@@ -1,8 +1,8 @@
 """Deterministic entity normalization for the fact store.
 
-Genes -> approved HGNC symbol (bio_toolkit.clients.hgnc_cache.resolve_symbol_cached
-— the persistent-cache wrapper; HGNC round trips are 3-10 s and would otherwise be
-re-paid on every ingest wave).
+Genes -> approved HGNC symbol (bio_toolkit.refdata.hgnc_index — the offline
+complete-set index; resolution is a dict lookup, so there is no network call and
+nothing to cache).
 Diseases -> disease-taxonomy pathology-tag slug (bio_toolkit.refdata.disease_taxonomy).
 Everything else -> a controlled-vocab slug.
 
@@ -16,7 +16,7 @@ from __future__ import annotations
 import functools
 import re
 
-from bio_toolkit.clients.hgnc_cache import resolve_symbol_cached
+from bio_toolkit.refdata.hgnc_index import resolve_symbol
 
 _slug_re = re.compile(r"[^a-z0-9]+")
 
@@ -25,15 +25,12 @@ def slugify(name: str) -> str:
     return _slug_re.sub("-", (name or "").strip().lower()).strip("-")
 
 
-@functools.lru_cache(maxsize=4096)
 def _gene(name: str) -> str | None:
-    # lru_cache is the in-process layer only; resolve_symbol_cached adds the
-    # persistent one, so a symbol survives across script runs. Without it every
-    # ingest wave re-paid ~3 s per gene (~10 s per non-gene phrase) to HGNC.
-    try:
-        return resolve_symbol_cached(name)
-    except Exception:
-        return None
+    # No caching layer: hgnc_index resolves from an in-process dict built once
+    # per run (~3 s), so a lookup is ~3 us. A missing or malformed TSV raises
+    # rather than resolving every gene to None — that is a configuration fault,
+    # and failing the wave loudly beats flooding review with false unresolveds.
+    return resolve_symbol(name)
 
 
 @functools.lru_cache(maxsize=1)

@@ -107,25 +107,18 @@ def extract_panelapp_genes(panelapp_path: Path = DEFAULT_PANELAPP_TABLE) -> List
     return unique_genes
 
 
-def load_hgnc_index(hgnc_path: Path = DEFAULT_HGNC_TSV) -> Dict[str, Dict]:
+def load_hgnc_index(hgnc_path: Path | None = None) -> Dict[str, Dict]:
     """
-    Load an HGNC complete-set TSV and build an upper(symbol) -> row-dict index.
+    Build an upper(symbol) -> row-dict index over the HGNC complete set.
 
-    Uses the stdlib csv reader (the original used pandas; the parsed result —
-    a per-symbol dict of column values — is identical for the columns this
-    module consumes: `symbol` and `uniprot_ids`).
+    Delegates to `refdata.hgnc_index`, which owns the TSV and memoizes the parse.
+    Kept as a thin wrapper so this module's existing call sites (which consume
+    `symbol` and `uniprot_ids`) keep working unchanged; `hgnc_path` still
+    overrides the file for callers pinning a specific snapshot.
     """
-    import csv
+    from bio_toolkit.refdata.hgnc_index import records
 
-    hgnc_path = Path(hgnc_path)
-    index: Dict[str, Dict] = {}
-    with open(hgnc_path, "r", encoding="utf-8", newline="") as f:
-        reader = csv.DictReader(f, delimiter="\t")
-        for row in reader:
-            symbol = str(row.get("symbol", "") or "").upper()
-            if symbol and symbol != "NAN":
-                index[symbol] = dict(row)
-    return index
+    return records(str(hgnc_path) if hgnc_path else None)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
