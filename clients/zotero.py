@@ -14,6 +14,7 @@ Requires the optional `pyzotero` dependency (`pip install -e ".[zotero]"` in too
 
 from __future__ import annotations
 
+import json
 import re
 import time
 import logging
@@ -22,10 +23,14 @@ from dataclasses import dataclass
 from pyzotero import zotero
 
 from bio_toolkit import config
+from bio_toolkit.util.cache import zotero_index_path
 
 logger = logging.getLogger(__name__)
 
-_PMID_RE = re.compile(r"PMID:\s*(\d+)", re.IGNORECASE)
+_PMID_RE = re.compile(r"(?:pmid|pubmed\s*id)\s*:?\s*(\d+)", re.IGNORECASE)
+_PUBMED_URL_RE = re.compile(r"(?:pubmed\.ncbi\.nlm\.nih\.gov|ncbi\.nlm\.nih\.gov/pubmed)/(\d+)")
+_DOI_TEXT_RE = re.compile(r"doi\s*:?\s*(10\.\S+)", re.IGNORECASE)
+_DOI_URL_RE = re.compile(r"doi\.org/(10\.\S+)")
 _TYPE_TAG_MAP = {"review": "review", "editorial": "editorial",
                  "letter": "letter", "erratum": "erratum"}
 
@@ -53,20 +58,41 @@ class DedupBaseline:
 
 
 def _extract_pmid(data: dict) -> str:
+    """Bare PMID from a Zotero item's ``data``, or "".
+
+    Source order and patterns match zotero-bot's genebot/identifiers.py, which is the
+    canonical rule set shared by dedup, PDF fetching and the audit bot. Kept in step
+    deliberately: bio_toolkit cannot import from the nested zotero-bot repo (the
+    dependency runs the other way), so the rules are mirrored, not shared. Every
+    source below is a FALLBACK — a fuller search can only find more identifiers,
+    which for dedup means fewer duplicates.
+    """
+    for field in ("extra", "url"):
+        text = data.get(field, "") or ""
+        if not text:
+            continue
+        m = _PMID_RE.search(text) if field == "extra" else None
+        if m:
+            return m.group(1)
+        m = _PUBMED_URL_RE.search(text)
+        if m:
+            return m.group(1)
     extra = data.get("extra", "") or ""
-    m = _PMID_RE.search(extra)
-    if m:
-        return m.group(1)
-    url = data.get("url", "") or ""
-    m = re.search(r"pubmed\.ncbi\.nlm\.nih\.gov/(\d+)", url)
+    m = _PUBMED_URL_RE.search(extra)
     return m.group(1) if m else ""
 
 
 def _extract_doi(data: dict) -> str:
-    doi = (data.get("DOI", "") or "").strip().lower()
-    if doi:
-        return doi.replace("https://doi.org/", "").replace("http://doi.org/", "")
-    return ""
+    """Bare lowercase DOI from a Zotero item's ``data``, or "". See _extract_pmid."""
+    raw = (data.get("DOI", "") or "").strip()
+    if not raw:
+        m = _DOI_TEXT_RE.search(data.get("extra", "") or "")
+        raw = m.group(1) if m else ""
+    if not raw:
+        m = _DOI_URL_RE.search(data.get("url", "") or "")
+        raw = m.group(1) if m else ""
+    return (raw.replace("https://doi.org/", "")
+               .replace("http://doi.org/", "").strip().lower())
 
 
 class ZoteroWriter:
@@ -122,6 +148,56 @@ class ZoteroWriter:
             trashed_pmids=frozenset(trashed_pmids), trashed_dois=frozenset(trashed_dois),
             library_size=len(active),
         )
+
+    # --- read: citekey -> metadata -----------------------------------------
+    def citekey_index(self, *, use_cache: bool = True,
+                      max_age_hours: float = 24.0) -> dict[str, dict]:
+        """{citationKey: {doi, pmid, title, year, journal}} for the whole group library.
+
+        The corpus PDFs are named `<citationKey>.pdf` by zotero-bot's
+        export_group_pdfs, so the citation key is an EXACT join between a file on disk
+        and its Zotero record — and that record already holds the DOI/PMID the bot got
+        from OpenAlex when it added the paper. Anything downstream that re-derives
+        those identifiers from the converted markdown is reconstructing, from OCR, data
+        that exists upstream in structured form.
+
+        A full sweep is ~275 requests / ~23 min against a 27k-item library, so the
+        result is cached on disk and reused for `max_age_hours`. Pass use_cache=False
+        to force a refresh after the bot has added papers.
+        """
+        cache = zotero_index_path()
+        if use_cache and cache.exists():
+            age_h = (time.time() - cache.stat().st_mtime) / 3600.0
+            if age_h < max_age_hours:
+                try:
+                    idx = json.loads(cache.read_text(encoding="utf-8"))
+                    logger.info("zotero citekey index: %d keys from cache (%.1fh old)",
+                                len(idx), age_h)
+                    return idx
+                except (OSError, json.JSONDecodeError):
+                    logger.warning("zotero index cache unreadable; refetching")
+
+        idx: dict[str, dict] = {}
+        for it in self._all(self.zot.items, itemType="-attachment"):
+            data = it.get("data", {})
+            ck = (data.get("citationKey") or "").strip()
+            if not ck:
+                continue
+            date = (data.get("date") or "").strip()
+            m = re.search(r"(1[5-9]\d{2}|20\d{2})", date)
+            idx[ck] = {"doi": _extract_doi(data), "pmid": _extract_pmid(data),
+                       "title": data.get("title", "") or "",
+                       "year": int(m.group(1)) if m else None,
+                       "journal": data.get("publicationTitle", "") or "",
+                       "zotero_key": data.get("key", "")}
+        logger.info("zotero citekey index: %d keys fetched", len(idx))
+        try:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text(json.dumps(idx, ensure_ascii=False), encoding="utf-8")
+        except OSError as e:                    # a cache we cannot write is not fatal
+            logger.warning("could not write zotero index cache: %s", e)
+        return idx
+
 
     # --- collections --------------------------------------------------------
 
