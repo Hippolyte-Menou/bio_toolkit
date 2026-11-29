@@ -24,6 +24,7 @@ API_ENDPOINTS = {
     "hpa": "https://www.proteinatlas.org",
     "impc": "https://www.ebi.ac.uk/mi/impc/solr",
     "zfin": "https://zfin.org",
+    "firecrawl": "https://api.firecrawl.dev/v2",
 }
 
 # UniProtKB entry-as-JSON template (one accession -> its UniProtKB record).
@@ -100,6 +101,74 @@ def ncbi_email() -> str:
     asks for an email so it can warn before rate-limiting.
     """
     return os.environ.get("NCBI_EMAIL") or NCBI_DEFAULT_EMAIL
+
+
+def mistral_api_key() -> str | None:
+    """Return the Mistral API key, or None if unconfigured.
+
+    Env `MISTRAL_API_KEY` first, then the gitignored
+    `tools/config/mistral_api_key.secret`. Optional — it is only needed by the
+    OCR fallback in `bio_toolkit.pdf.mistral_ocr` (scanned/image-based PDFs the
+    local text extractor cannot read), so a missing key must degrade to
+    "no OCR fallback", not crash every conversion wave. Never raises.
+    """
+    key = os.environ.get("MISTRAL_API_KEY")
+    if key:
+        return key
+    secret = Path(__file__).with_name("mistral_api_key.secret")
+    if secret.exists():
+        return secret.read_text(encoding="utf-8-sig").strip() or None
+    return None
+
+
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+
+# OpenRouter (and Cloudflare in front of it) rejects the default urllib
+# User-Agent with HTTP 403 / error 1010 before auth is ever considered. Any
+# client built on this module must send a real UA or every call fails in a way
+# that looks like a bad key.
+OPENROUTER_USER_AGENT = "literature-facts/1.0 (bio_toolkit)"
+
+
+def openrouter_api_key() -> str | None:
+    """Return the OpenRouter API key, or None if unconfigured.
+
+    Env `OPENROUTER_API_KEY` first, then the gitignored
+    `tools/config/openrouter_api_key.secret`. Optional and never raises, for the
+    same reason as `mistral_api_key`: OpenRouter backs an alternative extraction
+    path, and a missing key must degrade to "use the Task-subagent extractor",
+    not crash a wave.
+
+    OpenRouter is an OpenAI-compatible gateway (`OPENROUTER_BASE_URL` +
+    /chat/completions) that resells many model families, often below first-party
+    rates — e.g. `deepseek/deepseek-v4-flash-0731` at $0.09/$0.18 per MTok
+    against DeepSeek's own $0.14/$0.28. Model ids are namespaced `vendor/model`.
+    """
+    key = os.environ.get("OPENROUTER_API_KEY")
+    if key:
+        return key
+    secret = Path(__file__).with_name("openrouter_api_key.secret")
+    if secret.exists():
+        return secret.read_text(encoding="utf-8-sig").strip() or None
+    return None
+
+
+def firecrawl_api_key() -> str | None:
+    """Return the Firecrawl API key, or None if unconfigured.
+
+    Env `FIRECRAWL_API_KEY` first, then the gitignored
+    `tools/config/firecrawl_api_key.secret`. Optional and never raises: the
+    research index answers unauthenticated requests too, just at a much lower
+    rate limit — so a missing key must degrade to "slow discovery pass", not
+    crash a run. Keys are prefixed `fc-`.
+    """
+    key = os.environ.get("FIRECRAWL_API_KEY")
+    if key:
+        return key
+    secret = Path(__file__).with_name("firecrawl_api_key.secret")
+    if secret.exists():
+        return secret.read_text(encoding="utf-8-sig").strip() or None
+    return None
 
 
 def openalex_email() -> str:
